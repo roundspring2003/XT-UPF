@@ -1,0 +1,4 @@
+[submodule "go-upf"]
+	path = go-upf
+	url = https://github.com/roundspring2003/go-upf
+	branch = XT-UPF
