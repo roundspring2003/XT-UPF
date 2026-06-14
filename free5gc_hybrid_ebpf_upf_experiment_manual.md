@@ -11,7 +11,7 @@
 - UPF 將 QoS 資訊 flatten 成 eBPF maps。
 - XDP 在 packet early path 做 QoS lookup。
 - XDP 根據 QoS class 將封包 redirect 到不同 CPU pool。
-- 後續可接 Linux qdisc，例如 HTB、fq_codel、mqprio，做 queue/class scheduling。
+- 後續可接 Linux `mqprio`、XPS 與 NIC multi-queue，做 traffic class、TX queue 與 CPU mapping。
 
 整體資料流：
 
@@ -371,47 +371,10 @@ CPU 4:   latency-sensitive
 CPU 5-7: standard
 ```
 
-注意：HTB 不能分配 CPU。CPU 分流目前靠 XDP CPUMAP。若要將 TX queue 綁 CPU，後續要用 mqprio、XPS、IRQ affinity。
+CPU 分流目前靠 XDP CPUMAP。若要將 TX queue 綁 CPU，後續要用 mqprio、XPS、IRQ affinity。
 
-## 10. Linux qdisc 設計
+## 10. mqprio / XPS 設計
 
-### 10.1 HTB
-
-HTB 適合做 bandwidth shaping：
-
-- `rate`: 保證或基本速率。
-- `ceil`: 可借用到的最高速率。
-- `prio`: class dequeue priority。
-
-範例：
-
-```bash
-tc qdisc replace dev n3 root handle 1: htb default 20
-
-tc class replace dev n3 parent 1: classid 1:10 htb rate 20mbit ceil 100mbit prio 0
-tc class replace dev n3 parent 1: classid 1:20 htb rate 50mbit ceil 100mbit prio 1
-tc class replace dev n3 parent 1: classid 1:30 htb rate 10mbit ceil 100mbit prio 2
-```
-
-### 10.2 fq_codel
-
-`fq_codel` 適合掛在每個 HTB class 底下，做 class 內 fairness 與 queue delay control。
-
-```bash
-tc qdisc replace dev n3 parent 1:10 handle 10: fq_codel target 5ms interval 100ms ecn
-tc qdisc replace dev n3 parent 1:20 handle 20: fq_codel target 5ms interval 100ms ecn
-tc qdisc replace dev n3 parent 1:30 handle 30: fq_codel target 10ms interval 100ms ecn
-```
-
-注意：若 qdisc 掛在 N3 介面，封包可能已經是 GTP-U，fq_codel 看到的可能只是：
-
-```text
-UPF IP -> gNB IP, UDP 2152
-```
-
-不一定能區分 inner UE flow。
-
-### 10.3 mqprio / XPS
 
 若目標是不同 QoS class 使用不同 NIC TX queue，再綁不同 CPU，使用 mqprio + XPS。
 
@@ -605,16 +568,19 @@ cat /proc/softirqs
 - `cpu_select_fail` 不持續增加。
 - 不同 QoS class 主要落在預期 CPU pool。
 
-### 13.4 HTB bandwidth test
+### 13.4 TX queue distribution test
 
-觀察 qdisc/class counter：
+目的：確認不同 QoS class 能映射到預期的 traffic class、NIC TX queue 與 CPU。
+
+觀察：
 
 ```bash
 tc -s qdisc show dev n3
-tc -s class show dev n3
+ethtool -S n3
+mpstat -P ALL 1
 ```
 
-使用 iperf3 產生不同 class 流量，確認 rate/ceil 是否符合設定。
+使用不同 QoS class 的流量，確認 TX queue counter 與 CPU 使用分布符合設定。
 
 ## 14. 常見問題
 
@@ -655,21 +621,23 @@ bpftool prog show
 bpftool map show
 ```
 
-### 14.4 HTB class counter 不增加
+### 14.4 mqprio / TX queue 分布不符合預期
 
 可能原因：
 
-- qdisc 掛錯 interface。
-- filter 沒 match。
-- 尚未設定 `skb->priority` / `skb->mark` / DSCP。
+- mqprio 掛錯 interface。
+- `skb->priority` 沒有設定或 mapping 錯誤。
+- NIC 實際 TX queue 數量不足。
+- XPS CPU mask 設定錯誤。
 - 封包實際沒有走該介面。
 
 檢查：
 
 ```bash
 tc -s qdisc show dev n3
-tc -s class show dev n3
-tc filter show dev n3 parent 1:
+ethtool -l n3
+ethtool -S n3
+cat /sys/class/net/n3/queues/tx-*/xps_cpus
 ip route get <peer-ip>
 ```
 
@@ -713,10 +681,10 @@ DSCP 留給外部 N3 transport network
 比較模式：
 
 1. 原生 gtp5g。
-2. gtp5g + qdisc。
+2. gtp5g + mqprio/XPS。
 3. XDP CPUMAP CPU redirect。
 4. XDP + TC marking。
-5. XDP + TC + HTB/fq_codel。
+5. XDP + TC marking + mqprio/XPS。
 
 指標：
 
@@ -727,7 +695,7 @@ DSCP 留給外部 N3 transport network
 - softirq distribution
 - drop rate
 - map hit ratio
-- qdisc class counter
+- NIC TX queue counter
 
 ## 16. 實驗資料保存
 
@@ -776,7 +744,6 @@ bpftool map show > experiments/20260527-xdp-cpumap-qos/bpftool-map.txt
 - [ ] `ul_hit` 或 `dl_*_hit` 會隨流量增加。
 - [ ] `redirect` 會隨命中流量增加。
 - [ ] `cpu_select_fail` 不持續增加。
-- [ ] 若測 qdisc，`tc -s class` 有對應 counter。
 - [ ] 若測 CPU 分流，`mpstat` 或 `/proc/softirqs` 可觀察分布差異。
 
 ## 18. 關鍵結論
@@ -785,6 +752,5 @@ bpftool map show > experiments/20260527-xdp-cpumap-qos/bpftool-map.txt
 - QER 是 QoS flow policy 的合理承載點。
 - FAR 的 `tosTc` 是 outer transport marking，不是本機 queue scheduling 的必要條件。
 - `skb->priority` 給本機 qdisc；DSCP 給封包離開 UPF 後的網路。
-- HTB 做頻寬配置，不做 CPU 分配。
 - CPU 分流使用 XDP CPUMAP、mqprio/XPS 或 IRQ affinity。
 - 目前 XT-UPF 已有 XDP CPUMAP QoS 分流初版，下一步是補齊 TC/qdisc class marking 與 E2E performance evaluation。
